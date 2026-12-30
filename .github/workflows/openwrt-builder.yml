@@ -1,8 +1,13 @@
+
 name: OpenWrt Builder
 
 on:
   repository_dispatch:
   workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
 
 env:
   REPO_URL: https://github.com/coolsnowwolf/lede
@@ -21,13 +26,13 @@ jobs:
 
     steps:
     - name: Checkout 检出
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Initialization environment 初始化环境
       env:
         DEBIAN_FRONTEND: noninteractive
       run: |
-        sudo rm -rf /etc/apt/sources.list.d/* /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
         sudo docker image prune --all --force
         sudo -E apt-get -qq update
         sudo -E apt-get -qq install ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp ninja-build p7zip p7zip-full patch pkgconf python2.7 python3 python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev
@@ -35,22 +40,18 @@ jobs:
         sudo -E apt-get -qq clean
         sudo timedatectl set-timezone "$TZ"
         sudo mkdir -p /workdir
-        sudo chown $USER:$GROUPS /workdir
-    
+        sudo chown "$USER":"$USER" /workdir
+
     - name: Free Disk Space 释放磁盘空间
       uses: jlumbroso/free-disk-space@main
       with:
-        # this might remove tools that are actually needed,
-        # if set to "true" but frees about 6 GB
         tool-cache: true
-        # all of these default to true, but feel free to set to
-        # "false" if necessary for your workflow
         android: true
         dotnet: true
         haskell: true
         large-packages: true
         swap-storage: true
-    
+
     - name: Clone source code 克隆源代码
       working-directory: /workdir
       run: |
@@ -67,14 +68,14 @@ jobs:
         ccache: 'true'
         mixkey: ubuntu-22.04-${{ env.REPO_BRANCH }}
         prefix: /workdir/openwrt
-    
+
     - name: Load custom feeds 加载自定义源
       run: |
         [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
         chmod +x $DIY_P1_SH
         cd openwrt
         $GITHUB_WORKSPACE/$DIY_P1_SH
-    
+
     - name: Update & Install feeds 更新并安装源
       working-directory: ./openwrt
       run: |
@@ -124,7 +125,7 @@ jobs:
         echo "status=success" >> $GITHUB_OUTPUT
 
     - name: Upload firmware directory 上传固件目录
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@v7
       if: steps.organize.outputs.status == 'success' && !cancelled()
       with:
         name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
@@ -134,8 +135,8 @@ jobs:
       id: tag
       if: env.UPLOAD_RELEASE == 'true' && !cancelled()
       run: |
-        RELEASE_TAG="Lede-$(date +"%Y.%m.%d-%H%M")"
-        echo "RELEASE_TAG=$RELEASE_TAG" >> $GITHUB_OUTPUT
+        RELEASE_TAG="Lede-$(date +"%Y.%m.%d-%H%M")-${GITHUB_RUN_NUMBER}"
+        echo "release_tag=$RELEASE_TAG" >> $GITHUB_OUTPUT
         touch release.txt
         echo "status=success" >> $GITHUB_OUTPUT
         echo "源码仓库: https://github.com/coolsnowwolf/lede" >> release.txt
@@ -153,17 +154,47 @@ jobs:
         files: ${{ env.FIRMWARE }}/*
 
     - name: Delete Old Workflows 删除旧工作流
-      uses: Mattraks/delete-workflow-runs@main
+      uses: Mattraks/delete-workflow-runs@v2
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
         retain_days: 0
         keep_minimum_runs: 7
-    
+
     - name: Remove old Releases 删除旧发布
-      uses: dev-drprasad/delete-older-releases@master
       if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      uses: actions/github-script@v9
       with:
-        keep_latest: 7
-        delete_tags: true
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        github-token: ${{ secrets.GITHUB_TOKEN }}
+        script: |
+          const { owner, repo } = context.repo;
+
+          const releases = await github.paginate(
+            github.rest.repos.listReleases,
+            { owner, repo, per_page: 100 }
+          );
+
+          const stableReleases = releases
+            .filter(r => !r.draft && !r.prerelease)
+            .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+
+          for (const release of stableReleases.slice(7)) {
+            console.log(`Deleting release: ${release.tag_name}`);
+
+            await github.rest.repos.deleteRelease({
+              owner,
+              repo,
+              release_id: release.id
+            });
+
+            if (release.tag_name) {
+              try {
+                await github.rest.git.deleteRef({
+                  owner,
+                  repo,
+                  ref: `tags/${release.tag_name}`
+                });
+              } catch (error) {
+                console.log(`Tag deletion skipped: ${release.tag_name}: ${error.message}`);
+              }
+            }
+          }
